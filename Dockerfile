@@ -2,7 +2,8 @@
 # WordPress talking to an LDAP/OpenLDAP directory backend instead of a
 # plugin-local user table.
 #
-# Rebuilt daily by .github/workflows/build.yml and pushed to GHCR, so
+# Rebuilt by .github/workflows/build.yml whenever the upstream base changes
+# (checked daily) and pushed to GHCR, so
 # consumers just pull ghcr.io/grmt/wordpress-ldap-public:fpm-alpine /
 # :cli and get upstream WordPress/PHP security fixes automatically.
 #
