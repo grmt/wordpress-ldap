@@ -4,10 +4,12 @@ name: Build and push
 # current with upstream WordPress/PHP security fixes without anyone having
 # to remember to rebuild it.
 #
-# Runs on a schedule and always builds with --pull: if the upstream base
-# hasn't changed, the resulting image is bit-for-bit identical and the push
-# is a no-op (same digest, no new layers stored). No separate "did the base
-# change" check is needed -- GHCR/Docker already dedupe on digest.
+# Checks daily, but only builds when something changed: the upstream base
+# image's digest (stored as the org.opencontainers.image.base.digest label
+# of the last build), the Dockerfile or this workflow (push), or a manual
+# run. A rebuild is never bit-for-bit identical (the ldap layer gets new
+# file timestamps), so building unconditionally pushed a "new" image every
+# night and made every consumer pull and recreate for nothing.
 
 on:
   schedule:
@@ -15,7 +17,7 @@ on:
   workflow_dispatch: {}
   push:
     branches: [main]
-    paths: [Dockerfile]
+    paths: [Dockerfile, .github/workflows/build.yml]
 
 permissions:
   contents: read
@@ -49,22 +51,52 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute the base image for this flavour
+      - name: Compare the upstream base with the last build
         id: vars
         run: |
           if [ "${{ matrix.flavor }}" = "cli" ]; then
-            echo "base=wordpress:cli-php${PHP_VERSION}" >> "$GITHUB_OUTPUT"
+            base="wordpress:cli-php${PHP_VERSION}"
           else
-            echo "base=wordpress:php${PHP_VERSION}-${{ matrix.flavor }}" >> "$GITHUB_OUTPUT"
+            base="wordpress:php${PHP_VERSION}-${{ matrix.flavor }}"
           fi
+          image="ghcr.io/${{ github.repository_owner }}/wordpress-ldap-public:${{ matrix.tag }}"
+
+          base_digest=$(docker buildx imagetools inspect "$base" --format '{{json .Manifest}}' | jq -r .digest)
+          [ -n "$base_digest" ] && [ "$base_digest" != null ] || { echo "No digest for $base" >&2; exit 1; }
+
+          # Label of the image we pushed last time; empty if there is none yet
+          # (or it predates the label), which forces a build.
+          built_from=$(docker buildx imagetools inspect "$image" --format '{{json .Image}}' 2>/dev/null \
+            | jq -r 'if .config then . else (.["linux/amd64"] // {}) end
+                     | .config.Labels["org.opencontainers.image.base.digest"] // ""' || true)
+
+          build=true
+          if [ "${{ github.event_name }}" = schedule ] && [ "$built_from" = "$base_digest" ]; then
+            build=false
+          fi
+          echo "base $base@$base_digest, last build from ${built_from:-(unknown)}, build=$build"
+          {
+            echo "base=$base@$base_digest"
+            echo "base_name=docker.io/library/$base"
+            echo "base_digest=$base_digest"
+            echo "image=$image"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push (${{ matrix.tag }})
+        if: steps.vars.outputs.build == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
           pull: true
           push: true
+          # No provenance attestation: it carries a timestamp and changes the
+          # pushed digest on its own.
+          provenance: false
           build-args: |
             BASE=${{ steps.vars.outputs.base }}
             RUNTIME_USER=${{ matrix.runtime_user }}
-          tags: ghcr.io/${{ github.repository_owner }}/wordpress-ldap-public:${{ matrix.tag }}
+          labels: |
+            org.opencontainers.image.base.name=${{ steps.vars.outputs.base_name }}
+            org.opencontainers.image.base.digest=${{ steps.vars.outputs.base_digest }}
+          tags: ${{ steps.vars.outputs.image }}
